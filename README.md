@@ -4,78 +4,98 @@ I wanted to understand what actually goes into the "was this really you?"
 decision at login, so I built the smallest honest version: a streaming
 risk scorer that weighs explainable signals against what it knows about
 each account, and answers allow, step up to MFA, or block. Every decision
-comes with the list of signals that produced it, because a bare score is
-useless to whoever has to review a locked-out user.
+comes with the signals that produced it, because a bare score is useless to
+whoever has to review a locked-out user. Assessments persist in SQLite as
+the audit trail; operators get blocklists, trusted networks, device
+revocation, and an MFA-confirmed learning hook.
 
 Python 3.11+, standard library only.
 
 ## How it works
 
-```
-  login events (chronological) --> per-account profile (devices, networks,
-                                   IPs, hours, last location)
-                               --> short-window context (failure bursts,
-                                   one IP trying many accounts)
-                               --> weighted signals --> score 0-100
-                               --> allow (<35) / step_up (35-69) / block (70+)
+```mermaid
+flowchart TD
+    Client --> API[api.py /assess /assessments /confirm-mfa /blocklist]
+    CLI[cli.py legacy JSONL + subcommands] --> Service
+    API --> Service[service.py validation, persistence, operator controls]
+    Service --> Scorer[detector.py LoginRiskScorer: profile + context signals]
+    Service --> Repo[repository.py SQLite assessments, blocklist, trusted networks]
+    Service --> Eval[synth.py labelled SYNTHETIC evaluation]
+    Config[config.py env/JSON] --> Service
 ```
 
-Signals and weights, all tunable in `RiskConfig`:
+Signals and weights, tunable in `RiskConfig`. Allow <35, step_up 35-69,
+block 70+.
 
 | Signal | Points | Trigger |
 |---|---|---|
-| `impossible_travel` | 40 | Haversine distance from last login / elapsed time > 900 km/h, and at least 100 km |
-| `credential_stuffing` | 30 | Source IP tried 10+ distinct accounts, or 20+ failures, in 60 minutes |
-| `failed_burst` | 25 (10 if smaller) | 5+ failed attempts on the account in 30 minutes (3-4 for the smaller weight) |
-| `tor_exit` | 20 | Input flag: source IP is a Tor exit |
-| `new_device` | 15 | Device never seen for this account |
-| `new_network` | 15 | ASN-like network never seen for this account |
-| `datacenter_ip` | 15 | Input flag: source IP is a datacenter/hosting range |
-| `odd_hour` | 10 | Account has never logged in within an hour of this time |
-| `new_ip` | 5 | IP never seen for this account (cheap, IPs rotate) |
+| `blocklisted_ip` | 50 | Operator-blocklisted source IP |
+| `impossible_travel` | 40 | Distance/elapsed > 900 km/h, 100+ km |
+| `credential_stuffing` | 30 | IP tried 10+ accounts or 20+ failures in 60 min |
+| `failed_burst` | 25 (10 smaller) | 5+ failures in 30 min (3-4 smaller) |
+| `tor_exit` | 20 | Input flag: Tor exit |
+| `device_velocity` | 20 | Device tried 5+ distinct accounts in 60 min |
+| `new_device` | 15 | Device never seen |
+| `new_network` | 15 | Network never seen (unless operator-trusted) |
+| `datacenter_ip` | 15 | Input flag: datacenter/hosting |
+| `odd_hour` | 10 | Never logged in within an hour of this time |
+| `new_ip` | 5 | IP never seen (cheap, IPs rotate) |
 
-Details that matter:
-
-- **The scorer only learns from logins it allowed.** A blocked or
-  stepped-up success teaches the profile nothing, so an attacker cannot
-  train it to trust their device by succeeding once. The flip side: a
-  legitimate traveller who gets stepped up is not learned either, because
-  this code never sees whether MFA passed. A real system would learn on
-  MFA success; that hook is deliberately not faked here.
-- **Cold start is quiet.** With fewer than 3 known logins, profile signals
-  stay silent, so a new account is not flagged for being new. Context
-  signals (bursts, stuffing, Tor/datacenter flags) still apply.
-- **Weights are chosen so no single weak signal challenges anyone.** A new
-  phone at home is 15 (allow). A new phone on a hotel network is 35
-  (step up). Impossible travel alone is 40 (step up, not block), because
-  IP geolocation lies sometimes. Blocking takes a combination.
-- Failed attempts are context, not outcomes. Evaluation counts only
-  successful logins, flagged at step-up or block.
+- **Learning is gated**: only allowed logins teach automatically;
+  challenged logins teach only via `confirm_mfa` after MFA passes, so an
+  attacker cannot train the profile by succeeding once, and a legitimate
+  traveller does get learned, deliberately.
+- **Trust expires and revokes**: devices/networks carry last-seen times,
+  `prune_stale` forgets old trust, `revoke_device` handles a lost phone.
+- **Cold start is quiet**: under 3 known logins, profile signals stay
+  silent; context signals (bursts, stuffing, device velocity, flags,
+  blocklist) still apply.
+- **No single weak signal challenges anyone**: new phone at home 15
+  (allow), new phone on hotel network 35 (step up), impossible travel
+  alone 40 (step up, geolocation lies), blocking takes a combination or
+  a blocklist hit plus anything else.
 
 ## Quickstart
 
 ```bash
 python scripts/demo.py                                # synthetic-data demo
-PYTHONPATH=src python -m account_takeover_detector events.jsonl
-PYTHONPATH=src python -m unittest discover -s tests -v
+PYTHONPATH=src python -m account_takeover_detector events.jsonl  # legacy CLI
+PYTHONPATH=src python -m account_takeover_detector evaluate
+PYTHONPATH=src python -m unittest discover -s tests -v   # 52 tests
+PYTHONPATH=src python -m account_takeover_detector seed
+PYTHONPATH=src python -m account_takeover_detector serve  # HTTP API :8083
+make test && make demo
+docker compose up --build
 ```
 
-The CLI reads JSON-lines login events (`timestamp`, `account_id`, `ip`,
+The JSON-lines CLI reads events (`timestamp`, `account_id`, `ip`,
 `network_id`, `device_id`, `latitude`, `longitude`, `success`, optional
-`is_tor` / `is_datacenter`) in chronological order, prints every stepped-up
-or blocked login with its reasons, and exits 1 if anything was blocked.
+`is_tor`/`is_datacenter`) chronologically, prints stepped-up/blocked
+logins with reasons, exits 1 if anything blocked.
+Config: `ATO_HOST/PORT/DB_PATH/LOG_LEVEL` or JSON via `--config`.
+
+## API example (real output)
+
+```bash
+$ PYTHONPATH=src python -m account_takeover_detector --db /tmp/ato.db seed
+{"synthetic": true, "history_logins": 10,
+ "attack_decision": "step_up", "attack_score": 50}
+$ curl -s localhost:8083/accounts/synthetic-user-1/profile
+{"account_id": "synthetic-user-1", "login_count": 10,
+ "devices": ["synthetic-phone"], "networks": ["AS64500"], ...}
+$ curl -s -X POST localhost:8083/blocklist \
+    -d '{"ip": "203.0.113.99", "reason": "confirmed attacker"}'
+{"blocked_ip": "203.0.113.99", "reason": "confirmed attacker"}
+```
 
 ## Demo, measured
 
-All demo data is synthetic and labelled as such: 60 invented users, RFC
-5737 documentation IPs, 21 days of normal history to learn profiles from,
-then an evaluation period of normal logins (including legitimate travel,
-new phones, ISP IP rotation, and typo failures) plus 28 injected
-takeovers across four patterns: credential stuffing from a datacenter IP,
-impossible travel, a failure burst over Tor, and low-and-slow logins from
-a nearby city at a normal hour, half of them through a residential proxy
-on the victim's own ISP network. Seeded, so it reproduces exactly. Real
-output:
+All demo data is synthetic and labelled: 60 invented users, RFC 5737
+documentation IPs, 21 days of history, then normal logins (legitimate
+travel, new phones, IP rotation, typo failures) plus 28 injected takeovers:
+credential stuffing from a datacenter IP, impossible travel, failure burst
+over Tor, and low-and-slow nearby-city logins at a normal hour, half via a
+residential proxy on the victim's own ISP network. Seeded, re-run here:
 
 ```
 Synthetic data (seeded): invented users, RFC 5737 documentation IPs,
@@ -88,49 +108,50 @@ Decisions on successful logins (flagged = step_up or block):
   takeover: allow 3, step_up 5, block 20
 Confusion: TP 25, FP 8, TN 1097, FN 3
 Precision 75.8%, recall 89.3%, false-positive rate 0.72%
-
-Example blocked takeover, user-017 from 203.0.113.20:
-  score 90 -> block: new_device +15 (device dev-attacker never seen for this account); new_network +15 (network AS9009 never seen for this account); new_ip +5 (IP 203.0.113.20 never seen for this account); odd_hour +10 (login at 10:00 UTC, account has never logged in near this hour); credential_stuffing +30 (source IP tried 25 distinct accounts (25 failures) in the previous 60 minutes); datacenter_ip +15 (source IP flagged as datacenter/hosting range)
-Example missed takeover, user-034 from 198.51.103.32 (low-and-slow pattern):
-  score 20 -> allow: new_device +15 (device dev-attacker never seen for this account); new_ip +5 (IP 198.51.103.32 never seen for this account)
-Example flagged normal login, user-045 from 198.51.102.167 (false positive):
-  score 45 -> step_up: new_device +15 (device dev-user-045-newphone never seen for this account); new_network +15 (network AS3010 never seen for this account); new_ip +5 (IP 198.51.102.167 never seen for this account); odd_hour +10 (login at 08:00 UTC, account has never logged in near this hour)
-
-Throughput: 4334 events scored in 42 ms (103,589 events/sec)
 ```
 
-Reading the numbers honestly: the loud patterns (stuffing, Tor burst,
-impossible travel) are all caught, mostly as blocks. The misses are the
-low-and-slow logins on the victim's own ISP network, which look like a new
-phone and nothing else, and I would rather show that gap than tune the
-synthetic attacks until the score looks perfect. The 8 false positives are
-all step-ups, never blocks: mostly legitimate travel combined with a new
-phone or an odd hour, which is exactly the friction MFA exists to absorb.
-Throughput is from my machine and will vary.
+Loud patterns are caught, mostly as blocks; device velocity now stacks on
+credential stuffing (example blocked takeover scores 100, capped). Misses
+are low-and-slow logins on the victim's own ISP network, which look like a
+new phone and nothing else; I would rather show that gap than tune attacks
+until the score looks perfect. All 8 false positives are step-ups, never
+blocks, exactly the friction MFA exists to absorb.
 
-22 tests cover the haversine math, each signal in isolation, window
-expiry, cold start, threshold boundaries, the score cap, profile learning
-rules (allowed logins teach, blocked and failed ones do not), that the
-ground-truth label is never read by the scorer, and the synthetic
-evaluation end to end.
+## Tests
+
+52 tests, all passing: haversine, each signal including device velocity
+and blocklist, window expiry, cold start, thresholds, cap, learning rules
+(allowed/MFA-confirmed teach; blocked/failed do not), revoke/prune/trust,
+label never read by scorer, operator-list persistence, config, HTTP API
+end to end, legacy JSONL CLI, synthetic evaluation.
+
+## Design decisions and tradeoffs
+
+- **Step-up is the pressure valve**: weights aim false positives at MFA,
+  not lockout; blocks need combinations or an operator decision.
+- **Learning gated, then explicit**: allowed teaches automatically,
+  challenged teaches only through `confirm_mfa`.
+- **Operator controls persist** (blocklist, trusted networks); profiles
+  rebuild from allowed logins, matching how each state kind is owned.
 
 ## Limitations
 
-- Synthetic data, synthetic metrics. Real login traffic has VPNs, shared
-  NATs, corporate egress, and attackers who adapt; none of that is in the
-  generator, so 75.8% precision says something about this dataset, not
-  about production.
-- Tor and datacenter flags are inputs. This project does not maintain IP
-  intelligence; without an upstream lookup those two signals never fire.
-- Location comes from the event as given. IP geolocation error is why
-  impossible travel needs 100 km and 900 km/h before it counts, and why it
-  steps up instead of blocking on its own.
-- Profiles never forget. A device trusted once is trusted forever, and an
-  allowed low-and-slow takeover poisons the profile location, which can
-  flag the real user's next login as impossible travel. Expiry and
-  MFA-confirmed learning are the obvious next steps.
-- Weights are hand-picked and defended above, not learned. With real
-  labelled data I would fit them; without it, explainable guesses beat a
-  model trained on my own synthetic assumptions.
-- In-memory state only. Restarting the scorer forgets every profile, and
-  there is no persistence or multi-instance sharing.
+- Synthetic metrics: real traffic has VPNs, shared NATs, corporate egress,
+  adaptive attackers. 75.8% precision describes this dataset, not production.
+- Tor/datacenter flags are inputs; no IP intelligence is maintained.
+- Geolocation error is why impossible travel needs 100 km + 900 km/h and
+  only steps up alone.
+- Profiles are in-memory per process (assessments/operator lists persist).
+  An allowed low-and-slow takeover can poison profile location; expiry and
+  revoke mitigate, not eliminate.
+- Weights hand-picked and defended, not learned.
+
+## Roadmap
+
+- Persist profiles with last-seen so restarts keep learned trust.
+- Password-spray input signal (one password fingerprint across accounts).
+- Calibrate weights against dispositioned assessments.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

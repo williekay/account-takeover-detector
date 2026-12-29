@@ -1,0 +1,12 @@
+services:
+  app:
+    build: .
+    ports:
+      - "8083:8083"
+    environment:
+      ATO_LOG_LEVEL: INFO
+    volumes:
+      - app-data:/data
+    restart: unless-stopped
+volumes:
+  app-data:

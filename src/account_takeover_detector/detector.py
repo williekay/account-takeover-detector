@@ -56,6 +56,12 @@ class LoginEvent:
     is_datacenter: bool = False
     label_attack: bool = False
 
+    def __post_init__(self) -> None:
+        if not self.account_id or not self.ip or not self.device_id:
+            raise ValueError("account_id, ip and device_id are required")
+        if not -90 <= self.latitude <= 90 or not -180 <= self.longitude <= 180:
+            raise ValueError("latitude/longitude out of range")
+
 
 @dataclass(frozen=True)
 class Signal:
@@ -104,6 +110,14 @@ class RiskConfig:
     stuffing_failures: int = 20
     min_history_logins: int = 3  # below this, profile signals stay silent
     min_history_for_hours: int = 10
+    device_velocity_points: int = 20
+    device_velocity_accounts: int = 5
+    device_velocity_window: timedelta = timedelta(hours=1)
+    blocklisted_ip_points: int = 50
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.step_up_threshold < self.block_threshold <= 100:
+            raise ValueError("need 0 <= step_up < block <= 100")
 
 
 @dataclass
@@ -116,6 +130,8 @@ class AccountProfile:
     last_login_at: datetime | None = None
     last_latitude: float | None = None
     last_longitude: float | None = None
+    device_last_seen: dict = field(default_factory=dict)
+    network_last_seen: dict = field(default_factory=dict)
 
     def learn(self, event: LoginEvent) -> None:
         self.devices.add(event.device_id)
@@ -126,6 +142,22 @@ class AccountProfile:
         self.last_login_at = event.timestamp
         self.last_latitude = event.latitude
         self.last_longitude = event.longitude
+        self.device_last_seen[event.device_id] = event.timestamp
+        self.network_last_seen[event.network_id] = event.timestamp
+
+    def prune_stale(self, now: datetime, max_age_days: float = 180) -> int:
+        """Forget devices/networks not seen within max_age_days, so trust
+        expires instead of lasting forever. Returns entries removed."""
+        cutoff = now - timedelta(days=max_age_days)
+        removed = 0
+        for seen, known in ((self.device_last_seen, self.devices),
+                            (self.network_last_seen, self.networks)):
+            stale = [k for k, ts in seen.items() if ts < cutoff]
+            for key in stale:
+                seen.pop(key, None)
+                known.discard(key)
+                removed += 1
+        return removed
 
 
 class LoginRiskScorer:
@@ -137,6 +169,9 @@ class LoginRiskScorer:
         self._failures_by_account: dict[str, deque[datetime]] = defaultdict(deque)
         # ip -> deque of (timestamp, account_id, success)
         self._attempts_by_ip: dict[str, deque[tuple[datetime, str, bool]]] = defaultdict(deque)
+        self._attempts_by_device: dict[str, deque[tuple[datetime, str]]] = defaultdict(deque)
+        self.blocklisted_ips: set[str] = set()
+        self.allowlisted_networks: dict[str, set[str]] = defaultdict(set)
 
     def assess(self, event: LoginEvent) -> Assessment:
         cfg = self.config
@@ -149,6 +184,11 @@ class LoginRiskScorer:
         signals.extend(self._context_signals(event))
         if event.is_tor:
             signals.append(Signal("tor_exit", cfg.tor_points, "source IP flagged as Tor exit"))
+        if event.ip in self.blocklisted_ips:
+            signals.append(Signal("blocklisted_ip", cfg.blocklisted_ip_points,
+                                  "source IP is on the operator blocklist"))
+        if event.network_id in self.allowlisted_networks.get(event.account_id, set()):
+            signals = [s for s in signals if s.name != "new_network"]
         if event.is_datacenter:
             signals.append(Signal(
                 "datacenter_ip", cfg.datacenter_points,
@@ -172,6 +212,50 @@ class LoginRiskScorer:
 
     def assess_all(self, events: list[LoginEvent]) -> list[Assessment]:
         return [self.assess(event) for event in events]
+
+    def confirm_mfa(self, event: LoginEvent) -> None:
+        """Learn from a login whose MFA challenge passed. This is the hook
+        the original design deliberately left out: a stepped-up traveller
+        who proves themselves should teach the profile, an attacker who
+        cannot pass MFA never does."""
+        if not event.success:
+            raise ValueError("MFA confirmation needs a successful login")
+        self.profiles.setdefault(event.account_id, AccountProfile()).learn(event)
+
+    def revoke_device(self, account_id: str, device_id: str) -> bool:
+        profile = self.profiles.get(account_id)
+        if profile is None or device_id not in profile.devices:
+            return False
+        profile.devices.discard(device_id)
+        profile.device_last_seen.pop(device_id, None)
+        return True
+
+    def trust_network(self, account_id: str, network_id: str) -> None:
+        """Operator allowlist: this network stops counting as new."""
+        self.allowlisted_networks[account_id].add(network_id)
+
+    def block_ip(self, ip: str) -> None:
+        self.blocklisted_ips.add(ip)
+
+    def unblock_ip(self, ip: str) -> bool:
+        before = len(self.blocklisted_ips)
+        self.blocklisted_ips.discard(ip)
+        return len(self.blocklisted_ips) < before
+
+    def prune_stale(self, now: datetime, max_age_days: float = 180) -> int:
+        return sum(p.prune_stale(now, max_age_days) for p in self.profiles.values())
+
+    def profile_summary(self, account_id: str) -> dict | None:
+        profile = self.profiles.get(account_id)
+        if profile is None:
+            return None
+        return {"account_id": account_id, "login_count": profile.login_count,
+                "devices": sorted(profile.devices),
+                "networks": sorted(profile.networks),
+                "ips": sorted(profile.ips),
+                "active_hours": sorted(profile.hours),
+                "last_login_at": (profile.last_login_at.isoformat()
+                                  if profile.last_login_at else None)}
 
     # -- signals ---------------------------------------------------------
 
@@ -245,6 +329,16 @@ class LoginRiskScorer:
                 f"({ip_failures} failures) in the previous "
                 f"{cfg.stuffing_window.seconds // 60} minutes",
             ))
+        device_attempts = self._attempts_by_device[event.device_id]
+        device_cutoff = event.timestamp - cfg.device_velocity_window
+        while device_attempts and device_attempts[0][0] < device_cutoff:
+            device_attempts.popleft()
+        device_accounts = {account for _, account in device_attempts}
+        if len(device_accounts) >= cfg.device_velocity_accounts:
+            signals.append(Signal(
+                "device_velocity", cfg.device_velocity_points,
+                f"device tried {len(device_accounts)} distinct accounts in "
+                f"the previous {cfg.device_velocity_window.seconds // 60} minutes"))
         return signals
 
     # -- bookkeeping -----------------------------------------------------
@@ -257,6 +351,8 @@ class LoginRiskScorer:
     def _record(self, event: LoginEvent) -> None:
         self._attempts_by_ip[event.ip].append(
             (event.timestamp, event.account_id, event.success))
+        self._attempts_by_device[event.device_id].append(
+            (event.timestamp, event.account_id))
         if not event.success:
             self._failures_by_account[event.account_id].append(event.timestamp)
 
