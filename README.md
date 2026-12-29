@@ -68,6 +68,8 @@ make test && make demo
 docker compose up --build
 ```
 
+Docker build and run verified Dec 29, 2026: image `williekay/account-takeover-detector:local` built from this Dockerfile and the container health endpoint returned 200.
+
 The JSON-lines CLI reads events (`timestamp`, `account_id`, `ip`,
 `network_id`, `device_id`, `latitude`, `longitude`, `success`, optional
 `is_tor`/`is_datacenter`) chronologically, prints stepped-up/blocked
